@@ -52,6 +52,8 @@ class DeepAssociationsTest extends TestCase
     {
         parent::setUp();
         Configure::write('Database.deepAssociations', true);
+        // These tests assert the path based aliases, the plain name fallback is tested separately.
+        Configure::write('Database.deepAssociationsFallback', false);
 
         $this->comments = $this->getTableLocator()->get('Comments');
         $this->comments->belongsTo('Articles');

@@ -20,7 +20,6 @@ use Cake\Collection\CollectionInterface;
 use Cake\Core\App;
 use Cake\Core\ConventionsTrait;
 use Cake\Database\Exception\DatabaseException;
-use Cake\Database\Expression\FieldInterface;
 use Cake\Database\Expression\IdentifierExpression;
 use Cake\Database\Expression\QueryExpression;
 use Cake\Database\ExpressionInterface;
@@ -722,6 +721,10 @@ abstract class Association
         ];
         $options['alias'] ??= $this->_name;
         $options['sourceAlias'] ??= $this->getSource()->getAlias();
+        if ($options['alias'] !== $this->_name) {
+            // Lets the eager loader point references to the association name at the alias used.
+            $query->getEagerLoader()->addPathAlias($this->_name, $options['alias']);
+        }
 
         // This is set by joinWith to disable matching results
         if ($options['fields'] === false) {
@@ -768,7 +771,7 @@ abstract class Association
 
         $conditions = $dummy->clause('where');
         if ($conditions instanceof ExpressionInterface) {
-            $this->_rewriteAliases($conditions, $this->_aliasMap($query, $dummy, $options));
+            (new AliasRewriter($this->_aliasMap($query, $dummy, $options)))->rewriteExpression($conditions);
         }
 
         $query->join([$options['alias'] => [
@@ -1018,12 +1021,13 @@ abstract class Association
         $alias = $options['alias'] ?? $this->_name;
         $aliasMap = $this->_aliasMap($query, $surrogate, $options);
         if ($aliasMap) {
+            $rewriter = new AliasRewriter($aliasMap);
             $rewritten = [];
             foreach ($fields as $key => $field) {
                 if (is_string($field)) {
-                    $field = $this->_rewriteIdentifier($field, $aliasMap);
+                    $field = $rewriter->rewriteString($field);
                 } elseif ($field instanceof ExpressionInterface) {
-                    $this->_rewriteAliases($field, $aliasMap);
+                    $rewriter->rewriteExpression($field);
                 }
                 if (is_int($key)) {
                     $rewritten[] = $field;
@@ -1089,76 +1093,6 @@ abstract class Association
         }
 
         return $map;
-    }
-
-    /**
-     * Rewrites the table alias prefix of a `Alias.field` identifier
-     * according to the passed alias map.
-     *
-     * @param string $identifier The identifier to rewrite.
-     * @param array<string, string> $aliasMap Map of original aliases to query aliases.
-     * @return string
-     */
-    protected function _rewriteIdentifier(string $identifier, array $aliasMap): string
-    {
-        $pos = strpos($identifier, '.');
-        if ($pos === false) {
-            return $identifier;
-        }
-        $prefix = substr($identifier, 0, $pos);
-        if (!isset($aliasMap[$prefix])) {
-            return $identifier;
-        }
-
-        return $aliasMap[$prefix] . substr($identifier, $pos);
-    }
-
-    /**
-     * Rewrites all the field identifiers found in an expression tree so that
-     * references to the aliases in `$aliasMap` keys use the corresponding values.
-     *
-     * Sub-queries are left untouched as they carry their own table aliases.
-     *
-     * @param \Cake\Database\ExpressionInterface $expression The expression to rewrite.
-     * @param array<string, string> $aliasMap Map of original aliases to query aliases.
-     * @return void
-     */
-    protected function _rewriteAliases(ExpressionInterface $expression, array $aliasMap): void
-    {
-        if (!$aliasMap) {
-            return;
-        }
-
-        $rewrite = function (mixed $expression, ?string $clause = null) use ($aliasMap): void {
-            // Query::traverse() passes its clauses (with the clause name) instead of
-            // nested expressions. Sub-queries keep their own aliases, skip them.
-            if ($clause !== null || !$expression instanceof ExpressionInterface) {
-                return;
-            }
-
-            if ($expression instanceof IdentifierExpression) {
-                $expression->setIdentifier($this->_rewriteIdentifier($expression->getIdentifier(), $aliasMap));
-
-                return;
-            }
-
-            if ($expression instanceof FieldInterface) {
-                $field = $expression->getField();
-                if (is_string($field)) {
-                    $expression->setField($this->_rewriteIdentifier($field, $aliasMap));
-                } elseif (is_array($field)) {
-                    foreach ($field as $k => $f) {
-                        if (is_string($f)) {
-                            $field[$k] = $this->_rewriteIdentifier($f, $aliasMap);
-                        }
-                    }
-                    $expression->setField($field);
-                }
-            }
-        };
-
-        $rewrite($expression);
-        $expression->traverse($rewrite);
     }
 
     /**

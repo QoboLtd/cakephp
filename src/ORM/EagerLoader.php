@@ -115,6 +115,25 @@ class EagerLoader
     protected ?bool $_deepAssociations = null;
 
     /**
+     * Whether references to nested associations by their plain name are rewritten
+     * to the path based alias they are joined with, with a notice.
+     *
+     * When null, the value is read from the `Database.deepAssociationsFallback`
+     * configuration key, which defaults to true.
+     *
+     * @var bool|null
+     */
+    protected ?bool $_deepAssociationsFallback = null;
+
+    /**
+     * The associations attached to the query under an alias different from their
+     * name, as association name => list of aliases (as keys).
+     *
+     * @var array<string, array<string, true>>
+     */
+    protected array $_pathAliases = [];
+
+    /**
      * Sets the list of associations that should be eagerly loaded along for a
      * specific table using when a query is provided. The list of associated tables
      * passed to this method must have been previously set as associations using the
@@ -270,6 +289,105 @@ class EagerLoader
     }
 
     /**
+     * Sets whether references to nested associations by their plain name are
+     * rewritten to the path based alias they are joined with.
+     *
+     * Enabling deep associations changes the alias of nested associations, so
+     * conditions, fields and order clauses using `Authors.name` for an association
+     * contained as `Articles.Authors` would no longer work. While the fallback is
+     * enabled, such references are rewritten to `Articles_Authors.name` and an
+     * `E_USER_NOTICE` is triggered. `_matchingData` entries are also made available
+     * under the plain association name, with a notice for each query result.
+     * References to an association joined through several paths cannot be
+     * rewritten and throw an exception.
+     *
+     * Disable the fallback once the application uses the path based aliases
+     * everywhere. The default value is read from the `Database.deepAssociationsFallback`
+     * configuration key, and is true when it is not set.
+     *
+     * @param bool $enable Whether to enable the plain name fallback.
+     * @return $this
+     */
+    public function setDeepAssociationsFallback(bool $enable)
+    {
+        $this->_deepAssociationsFallback = $enable;
+        $this->_matching?->setDeepAssociationsFallback($enable);
+
+        return $this;
+    }
+
+    /**
+     * Gets whether references to nested associations by their plain name are
+     * rewritten to the path based alias they are joined with.
+     *
+     * Always false when deep associations are disabled.
+     *
+     * @return bool
+     */
+    public function isDeepAssociationsFallbackEnabled(): bool
+    {
+        if (!$this->isDeepAssociationsEnabled()) {
+            return false;
+        }
+
+        $this->_deepAssociationsFallback ??= (bool)(Configure::read('Database.deepAssociationsFallback') ?? true);
+
+        return $this->_deepAssociationsFallback;
+    }
+
+    /**
+     * Registers an association attached to the query under an alias different from its name.
+     *
+     * @param string $name The association name.
+     * @param string $alias The alias used in the query.
+     * @return void
+     * @internal
+     */
+    public function addPathAlias(string $name, string $alias): void
+    {
+        $this->_pathAliases[$name][$alias] = true;
+    }
+
+    /**
+     * Returns the plain association names that can be used to reference associations
+     * joined under a path based alias.
+     *
+     * The first element maps the association names to the alias used in the query.
+     * The second one lists the association names that are joined under several aliases,
+     * with the list of aliases. Names that are also an alias in the query are skipped.
+     *
+     * @param \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface|array> $query The query.
+     * @return array{0: array<string, string>, 1: array<string, list<string>>}
+     * @internal
+     */
+    public function pathAliasFallbacks(SelectQuery $query): array
+    {
+        $existing = [];
+        foreach (array_keys($query->clause('from')) as $alias) {
+            $existing[$alias] = true;
+        }
+        foreach (array_keys($query->clause('join')) as $alias) {
+            $existing[$alias] = true;
+        }
+
+        $map = [];
+        $ambiguous = [];
+        foreach ($this->_pathAliases as $name => $aliases) {
+            if (isset($existing[$name])) {
+                continue;
+            }
+            $aliases = array_keys($aliases);
+            if (count($aliases) === 1) {
+                $map[$name] = $aliases[0];
+            } else {
+                $ambiguous[$name] = $aliases;
+            }
+        }
+
+        return [$map, $ambiguous];
+    }
+
+    /**
      * Returns the eager loader used for `matching` associations, creating it if required.
      *
      * @return self
@@ -279,6 +397,7 @@ class EagerLoader
         if ($this->_matching === null) {
             $this->_matching = new static();
             $this->_matching->_deepAssociations = $this->_deepAssociations;
+            $this->_matching->_deepAssociationsFallback = $this->_deepAssociationsFallback;
         }
 
         return $this->_matching;
@@ -477,6 +596,7 @@ class EagerLoader
             return;
         }
 
+        $this->_pathAliases = [];
         $attachable = $this->attachableAssociations($repository);
         $processed = [];
         do {
@@ -495,6 +615,77 @@ class EagerLoader
             $newAttachable = $this->attachableAssociations($repository);
             $attachable = array_diff_key($newAttachable, $processed);
         } while ($attachable !== []);
+
+        $this->_applyPathAliasFallback($query);
+    }
+
+    /**
+     * Rewrites references to nested associations by their plain name to the path
+     * based alias they are joined with, triggering a notice for each of them.
+     *
+     * @param \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface|array> $query The query to rewrite.
+     * @return void
+     * @see \Cake\ORM\EagerLoader::setDeepAssociationsFallback()
+     */
+    protected function _applyPathAliasFallback(SelectQuery $query): void
+    {
+        if (!$this->_pathAliases || !$this->isDeepAssociationsFallbackEnabled()) {
+            return;
+        }
+
+        [$map, $ambiguous] = $this->pathAliasFallbacks($query);
+        if (!$map && !$ambiguous) {
+            return;
+        }
+
+        $rewriter = new AliasRewriter($map, $ambiguous);
+        $rewriter->rewriteQuery($query);
+        foreach ($rewriter->used() as $name => $alias) {
+            trigger_error(static::fallbackNotice($name, $alias), E_USER_NOTICE);
+        }
+    }
+
+    /**
+     * Returns the notice triggered when `_matchingData` entries are also made available
+     * under the plain association name.
+     *
+     * @param array<string, string> $fallback Map of association names to the aliases used in the query.
+     * @return string
+     * @internal
+     */
+    public static function matchingFallbackNotice(array $fallback): string
+    {
+        $pairs = [];
+        foreach ($fallback as $name => $alias) {
+            $pairs[] = "`{$alias}` as `{$name}`";
+        }
+
+        return sprintf(
+            'The `_matchingData` entries %s are also available under the association name because ' .
+            '`Database.deepAssociations` is enabled. Read them using the alias the association is joined with, ' .
+            'and disable `Database.deepAssociationsFallback` once all references are updated.',
+            implode(', ', $pairs),
+        );
+    }
+
+    /**
+     * Returns the notice triggered when a nested association is referenced by its plain name.
+     *
+     * @param string $name The association name used.
+     * @param string $alias The alias the association is joined with.
+     * @return string
+     * @internal
+     */
+    public static function fallbackNotice(string $name, string $alias): string
+    {
+        return sprintf(
+            'The association `%s` is joined as `%s` because `Database.deepAssociations` is enabled, ' .
+            'use `%s` instead of `%s`. Disable `Database.deepAssociationsFallback` once all references are updated.',
+            $name,
+            $alias,
+            $alias,
+            $name,
+        );
     }
 
     /**

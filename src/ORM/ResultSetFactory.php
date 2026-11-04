@@ -72,7 +72,7 @@ class ResultSetFactory
      * entity hydration.
      *
      * @param \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface|array> $query The query from where to derive the data.
-     * @return array{primaryAlias: string, registryAlias: string, entityClass: class-string<\Cake\Datasource\EntityInterface>, hydrate: bool, autoFields: bool|null, matchingColumns: array, dtoClass: class-string|null, matchingAssoc: array, containAssoc: array, fields: array}
+     * @return array{primaryAlias: string, registryAlias: string, entityClass: class-string<\Cake\Datasource\EntityInterface>, hydrate: bool, autoFields: bool|null, matchingColumns: array, dtoClass: class-string|null, matchingAssoc: array, containAssoc: array, fields: array, matchingFallback: array<string, string>}
      */
     protected function collectData(SelectQuery $query): array
     {
@@ -92,6 +92,14 @@ class ResultSetFactory
             ->match(['matching' => true])
             ->indexBy('alias')
             ->toArray();
+
+        $data['matchingFallback'] = [];
+        if ($query->getEagerLoader()->isDeepAssociationsFallbackEnabled()) {
+            $data['matchingFallback'] = $this->matchingFallback($data['matchingAssoc']);
+            if ($data['matchingFallback']) {
+                trigger_error(EagerLoader::matchingFallbackNotice($data['matchingFallback']), E_USER_NOTICE);
+            }
+        }
 
         $data['containAssoc'] = (new Collection(array_reverse($assocMap)))
             ->match(['matching' => false])
@@ -122,6 +130,35 @@ class ResultSetFactory
         $data['fields'] = $fields;
 
         return $data;
+    }
+
+    /**
+     * Returns the plain association names under which `_matchingData` entries stored
+     * under a path based alias are also made available, mapped to that alias.
+     *
+     * Names matching several aliases, or that are an alias themselves, are skipped.
+     *
+     * @param array $matchingAssoc The matching associations keyed by alias.
+     * @return array<string, string>
+     */
+    protected function matchingFallback(array $matchingAssoc): array
+    {
+        $names = [];
+        foreach ($matchingAssoc as $alias => $assoc) {
+            $name = $assoc['instance']->getName();
+            if ($name !== $alias) {
+                $names[$name][] = $alias;
+            }
+        }
+
+        $fallback = [];
+        foreach ($names as $name => $aliases) {
+            if (count($aliases) === 1 && !isset($matchingAssoc[$name])) {
+                $fallback[$name] = $aliases[0];
+            }
+        }
+
+        return $fallback;
     }
 
     /**
@@ -235,6 +272,12 @@ class ResultSetFactory
         }
 
         if (isset($results['_matchingData'])) {
+            // Let the entries be read using the plain association name as well.
+            foreach ($data['matchingFallback'] as $name => $alias) {
+                if (array_key_exists($alias, $results['_matchingData'])) {
+                    $results['_matchingData'][$name] = $results['_matchingData'][$alias];
+                }
+            }
             $results[$data['primaryAlias']]['_matchingData'] = $results['_matchingData'];
         }
 
