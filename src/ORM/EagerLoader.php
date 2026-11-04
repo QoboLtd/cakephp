@@ -888,12 +888,14 @@ class EagerLoader
     {
         $result = [];
         foreach ($matching as $loadable) {
+            $this->_checkPathAliasCollision($result, $loadable);
             $result[$loadable->queryAlias()] = $loadable;
             $result = $this->mergeJoins($result, $this->_resolveJoins($loadable->associations(), []));
         }
         foreach ($associations as $table => $loadable) {
             $inMatching = isset($matching[$table]);
             if (!$inMatching && $loadable->canBeJoined()) {
+                $this->_checkPathAliasCollision($result, $loadable);
                 $result[$loadable->queryAlias()] = $loadable;
                 $result = $this->mergeJoins($result, $this->_resolveJoins($loadable->associations(), []));
                 continue;
@@ -911,6 +913,39 @@ class EagerLoader
     }
 
     /**
+     * Throws an exception when deep associations are enabled and the passed association
+     * is joined under the same alias as an association reached through a different path.
+     *
+     * Path based aliases replace dots with underscores, so `Creator_Contacts.Emails`
+     * and `Creator.Contacts_Emails` are both joined as `Creator_Contacts_Emails`, and
+     * one of the joins would be lost.
+     *
+     * @param array<string, \Cake\ORM\EagerLoadable> $joins The joins collected so far, keyed by alias.
+     * @param \Cake\ORM\EagerLoadable $loadable The association to join.
+     * @return void
+     * @throws \InvalidArgumentException When the alias is already used by a different association path.
+     */
+    protected function _checkPathAliasCollision(array $joins, EagerLoadable $loadable): void
+    {
+        $alias = $loadable->queryAlias();
+        if (
+            !isset($joins[$alias]) ||
+            !$this->isDeepAssociationsEnabled() ||
+            $joins[$alias]->aliasPath() === $loadable->aliasPath()
+        ) {
+            return;
+        }
+
+        throw new InvalidArgumentException(sprintf(
+            'The associations `%s` and `%s` are both joined as `%s` because `Database.deepAssociations` ' .
+            'is enabled. Rename one of the associations so that their paths produce different aliases.',
+            $joins[$alias]->aliasPath(),
+            $loadable->aliasPath(),
+            $alias,
+        ));
+    }
+
+    /**
      * Merges association joins and throws an exception if there are conflicts.
      *
      * @param array<string, \Cake\ORM\EagerLoadable> $a
@@ -920,6 +955,7 @@ class EagerLoader
     private function mergeJoins(array $a, array $b): array
     {
         foreach ($b as $alias => $loadable) {
+            $this->_checkPathAliasCollision($a, $loadable);
             if (isset($a[$alias])) {
                 assert(false, sprintf(
                     'You cannot join with `%s` because it conflicts with the existing `%s` join.'

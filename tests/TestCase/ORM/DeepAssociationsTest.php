@@ -21,6 +21,7 @@ use Cake\ORM\EagerLoader;
 use Cake\ORM\Query\SelectQuery;
 use Cake\ORM\Table;
 use Cake\TestSuite\TestCase;
+use InvalidArgumentException;
 
 /**
  * Tests joining the same association through different paths in a single
@@ -430,5 +431,72 @@ class DeepAssociationsTest extends TestCase
         $article = $query->firstOrFail();
         $this->assertSame('larry', $article->creator->profile->first_name);
         $this->assertSame('larry', $article->modifier->profile->first_name);
+    }
+
+    /**
+     * Wires associations whose paths produce the same alias: `Creator_Contacts.Profiles`
+     * and `Creator.Contacts_Profiles` are both joined as `Creator_Contacts_Profiles`.
+     */
+    protected function collidingArticles(): Table
+    {
+        $articles = $this->getTableLocator()->get('Articles');
+        $articles->belongsTo('Creator', ['className' => 'Authors', 'foreignKey' => 'author_id']);
+        $articles->belongsTo('Creator_Contacts', ['className' => 'Authors', 'foreignKey' => 'author_id']);
+        $articles->Creator->getTarget()->hasOne('Contacts_Profiles', [
+            'className' => 'Profiles',
+            'foreignKey' => 'user_id',
+        ]);
+        $articles->Creator_Contacts->getTarget()->hasOne('Profiles', ['foreignKey' => 'user_id']);
+        $articles->belongsTo('Creator_Contacts_Profiles', ['className' => 'Profiles', 'foreignKey' => 'author_id']);
+
+        return $articles;
+    }
+
+    public function testPathAliasCollisionInContain(): void
+    {
+        $query = $this->collidingArticles()->find()
+            ->contain(['Creator_Contacts.Profiles', 'Creator.Contacts_Profiles']);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage(
+            'The associations `Creator_Contacts.Profiles` and `Creator.Contacts_Profiles` are both joined as ' .
+            '`Creator_Contacts_Profiles` because `Database.deepAssociations` is enabled.',
+        );
+        $query->sql();
+    }
+
+    public function testPathAliasCollisionBetweenMatchingAndContain(): void
+    {
+        $query = $this->collidingArticles()->find()
+            ->matching('Creator_Contacts.Profiles')
+            ->contain(['Creator.Contacts_Profiles']);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('are both joined as `Creator_Contacts_Profiles`');
+        $query->sql();
+    }
+
+    public function testPathAliasCollisionWithTopLevelAssociation(): void
+    {
+        $query = $this->collidingArticles()->find()
+            ->contain(['Creator_Contacts_Profiles', 'Creator_Contacts.Profiles']);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage(
+            'The associations `Creator_Contacts_Profiles` and `Creator_Contacts.Profiles` are both joined as ' .
+            '`Creator_Contacts_Profiles`',
+        );
+        $query->sql();
+    }
+
+    public function testNoPathAliasCollisionWhenDisabled(): void
+    {
+        Configure::write('Database.deepAssociations', false);
+        $query = $this->collidingArticles()->find()
+            ->contain(['Creator_Contacts.Profiles', 'Creator.Contacts_Profiles']);
+
+        $sql = $this->sql($query);
+        $this->assertStringContainsString('LEFT JOIN profiles Profiles', $sql);
+        $this->assertStringContainsString('LEFT JOIN profiles Contacts_Profiles', $sql);
     }
 }
