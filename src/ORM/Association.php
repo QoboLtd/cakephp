@@ -688,6 +688,10 @@ abstract class Association
      * - joinType: The SQL join type to use in the query.
      * - negateMatch: Will append a condition to the passed query for excluding matches.
      *   with this association.
+     * - alias: The alias to join the target table with. Defaults to the association name.
+     *   Conditions and fields referencing the target table alias are rewritten to use it.
+     * - sourceAlias: The alias under which the source table appears in the query.
+     *   Defaults to the source table alias.
      *
      * @param \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface|array> $query the query to be altered to include the target table data
      * @param array<string, mixed> $options Any extra options or overrides to be taken into account
@@ -708,6 +712,12 @@ abstract class Association
             'table' => $table,
             'finder' => $this->getFinder(),
         ];
+        $options['alias'] ??= $this->name;
+        $options['sourceAlias'] ??= $this->getSource()->getAlias();
+        if ($options['alias'] !== $this->name) {
+            // Lets the eager loader point references to the association name at the alias used.
+            $query->getEagerLoader()->addPathAlias($this->name, $options['alias']);
+        }
 
         // This is set by joinWith to disable matching results
         if ($options['fields'] === false) {
@@ -752,9 +762,14 @@ abstract class Association
         $dummy->where($options['conditions']);
         $this->dispatchBeforeFind($dummy);
 
-        $query->join([$this->name => [
+        $conditions = $dummy->clause('where');
+        if ($conditions instanceof ExpressionInterface) {
+            (new AliasRewriter($this->aliasMap($query, $dummy, $options)))->rewriteExpression($conditions);
+        }
+
+        $query->join([$options['alias'] => [
             'table' => $options['table'],
-            'conditions' => $dummy->clause('where'),
+            'conditions' => $conditions,
             'type' => $options['joinType'],
         ]]);
 
@@ -776,7 +791,8 @@ abstract class Association
     {
         $target = $this->getTarget();
         if (!empty($options['negateMatch'])) {
-            $primaryKey = $query->aliasFields((array)$target->getPrimaryKey(), $this->name);
+            $alias = $options['alias'] ?? $this->name;
+            $primaryKey = $query->aliasFields((array)$target->getPrimaryKey(), $alias);
             $query->andWhere(function ($exp) use ($primaryKey) {
                 array_map($exp->isNull(...), $primaryKey);
 
@@ -796,11 +812,18 @@ abstract class Association
      *   with this association
      * @param string|null $targetProperty The property name in the source results where the association
      * data should be nested in. Will use the default one if not provided.
+     * @param string|null $sourceAlias The key in the row under which the source results are found.
+     * Will use the source table alias if not provided.
      * @return array
      */
-    public function transformRow(array $row, string $nestKey, bool $joined, ?string $targetProperty = null): array
-    {
-        $sourceAlias = $this->getSource()->getAlias();
+    public function transformRow(
+        array $row,
+        string $nestKey,
+        bool $joined,
+        ?string $targetProperty = null,
+        ?string $sourceAlias = null,
+    ): array {
+        $sourceAlias = $sourceAlias ?: $this->getSource()->getAlias();
         $nestKey = $nestKey ?: $this->name;
         $targetProperty = $targetProperty ?: $this->getProperty();
         if (isset($row[$sourceAlias])) {
@@ -819,11 +842,13 @@ abstract class Association
      * @param array<string, mixed> $row The row to set a default on.
      * @param bool $joined Whether the row is a result of a direct join
      *   with this association
+     * @param string|null $sourceAlias The key in the row under which the source results are found.
+     * Will use the source table alias if not provided.
      * @return array<string, mixed>
      */
-    public function defaultRowValue(array $row, bool $joined): array
+    public function defaultRowValue(array $row, bool $joined, ?string $sourceAlias = null): array
     {
-        $sourceAlias = $this->getSource()->getAlias();
+        $sourceAlias = $sourceAlias ?: $this->getSource()->getAlias();
         if (isset($row[$sourceAlias])) {
             $row[$sourceAlias][$this->getProperty()] = null;
         }
@@ -978,8 +1003,81 @@ abstract class Association
             }
         }
 
-        $query->select($query->aliasFields($fields, $this->name));
-        $query->addDefaultTypes($this->getTarget(), $this->name);
+        $alias = $options['alias'] ?? $this->name;
+        $aliasMap = $this->aliasMap($query, $surrogate, $options);
+        if ($aliasMap) {
+            $rewriter = new AliasRewriter($aliasMap);
+            $rewritten = [];
+            foreach ($fields as $key => $field) {
+                if (is_string($field)) {
+                    $field = $rewriter->rewriteString($field);
+                } elseif ($field instanceof ExpressionInterface) {
+                    $rewriter->rewriteExpression($field);
+                }
+                if (is_int($key)) {
+                    $rewritten[] = $field;
+                    continue;
+                }
+                // Already aliased fields (`Alias__field`) need their alias rewritten too.
+                $pos = strpos($key, '__');
+                if ($pos > 0 && isset($aliasMap[substr($key, 0, $pos)])) {
+                    $key = $aliasMap[substr($key, 0, $pos)] . substr($key, $pos);
+                }
+                $rewritten[$key] = $field;
+            }
+            $fields = $rewritten;
+        }
+
+        $query->select($query->aliasFields($fields, $alias));
+        $query->addDefaultTypes($this->getTarget(), $alias);
+    }
+
+    /**
+     * Returns a map of table aliases that need to be rewritten in conditions and
+     * fields built against the target table, when the association is attached
+     * to a query under a different alias than the target table one.
+     *
+     * When the query uses deep association aliases, associations contained in
+     * the surrogate query that will be joined are mapped as well, as they are
+     * attached to `$query` under an alias derived from their full path.
+     *
+     * The returned array maps the original alias to the alias used in the query.
+     * An empty array is returned when no rewriting is needed.
+     *
+     * @param \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface|array> $query the query the association is attached to
+     * @param \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface|array> $surrogate the query built for the target table
+     * @param array<string, mixed> $options options passed to the method `attachTo`
+     * @return array<string, string>
+     */
+    protected function aliasMap(SelectQuery $query, SelectQuery $surrogate, array $options): array
+    {
+        $map = [];
+        $targetAlias = $this->getTarget()->getAlias();
+        $alias = $options['alias'] ?? $this->name;
+        if ($alias !== $targetAlias) {
+            $map[$targetAlias] = $alias;
+        }
+
+        $sourceTableAlias = $this->getSource()->getAlias();
+        $sourceAlias = $options['sourceAlias'] ?? $sourceTableAlias;
+        if ($sourceAlias !== $sourceTableAlias && $sourceTableAlias !== $targetAlias) {
+            $map[$sourceTableAlias] = $sourceAlias;
+        }
+
+        if (!$query->getEagerLoader()->isDeepAssociationsEnabled()) {
+            return $map;
+        }
+
+        $loader = $surrogate->getEagerLoader();
+        if (!$loader->getContain() && !$loader->getMatching()) {
+            return $map;
+        }
+
+        foreach ($loader->attachableAssociations($this->getTarget()) as $nestedAlias => $loadable) {
+            $map[$nestedAlias] = EagerLoader::deepAlias($alias . '.' . $loadable->aliasPath());
+        }
+
+        return $map;
     }
 
     /**
@@ -1096,8 +1194,8 @@ abstract class Association
     protected function joinCondition(array $options): array
     {
         $conditions = [];
-        $tAlias = $this->name;
-        $sAlias = $this->getSource()->getAlias();
+        $tAlias = $options['alias'] ?? $this->name;
+        $sAlias = $options['sourceAlias'] ?? $this->getSource()->getAlias();
         $foreignKey = (array)$options['foreignKey'];
         $bindingKey = (array)$this->getBindingKey();
 

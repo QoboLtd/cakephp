@@ -106,6 +106,26 @@ class EagerLoadable
     protected ?string $targetProperty = null;
 
     /**
+     * The alias under which this association is joined in the generated query.
+     *
+     * By default this is the association name. When deep associations are
+     * enabled (see `Database.deepAssociations`) nested associations are aliased
+     * using their full association path (e.g. `Creator_Contacts`) so that the
+     * same association can be joined through different paths.
+     *
+     * @var string|null
+     */
+    protected ?string $queryAlias = null;
+
+    /**
+     * The alias under which the source (parent) table of this association
+     * appears in the generated query.
+     *
+     * @var string|null
+     */
+    protected ?string $sourceAlias = null;
+
+    /**
      * Constructor. The $config parameter accepts the following array
      * keys:
      *
@@ -117,6 +137,8 @@ class EagerLoadable
      * - propertyPath
      * - forMatching
      * - targetProperty
+     * - queryAlias
+     * - sourceAlias
      *
      * The keys maps to the settable properties in this class.
      *
@@ -148,6 +170,12 @@ class EagerLoadable
         }
         if (isset($config['targetProperty'])) {
             $this->targetProperty = $config['targetProperty'];
+        }
+        if (isset($config['queryAlias'])) {
+            $this->queryAlias = $config['queryAlias'];
+        }
+        if (isset($config['sourceAlias'])) {
+            $this->sourceAlias = $config['sourceAlias'];
         }
     }
 
@@ -197,6 +225,29 @@ class EagerLoadable
     public function aliasPath(): string
     {
         return $this->aliasPath;
+    }
+
+    /**
+     * Gets the alias under which this association is joined in the generated query.
+     *
+     * Defaults to the association name.
+     *
+     * @return string
+     */
+    public function queryAlias(): string
+    {
+        return $this->queryAlias ?? $this->name;
+    }
+
+    /**
+     * Gets the alias under which the source (parent) table of this association
+     * appears in the generated query, or null when unknown.
+     *
+     * @return string|null
+     */
+    public function sourceAlias(): ?string
+    {
+        return $this->sourceAlias;
     }
 
     /**

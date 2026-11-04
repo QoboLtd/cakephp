@@ -16,6 +16,7 @@ declare(strict_types=1);
  */
 namespace Cake\ORM;
 
+use Cake\Core\Configure;
 use Cake\ORM\Query\SelectQuery;
 use Closure;
 use InvalidArgumentException;
@@ -101,6 +102,43 @@ class EagerLoader
      * @var bool
      */
     protected bool $autoFields = true;
+
+    /**
+     * Whether nested associations should be joined using aliases derived from
+     * their full association path instead of the plain association name.
+     *
+     * When null, the value is read from the `Database.deepAssociations`
+     * configuration key.
+     *
+     * @var bool|null
+     */
+    protected ?bool $deepAssociations = null;
+
+    /**
+     * Whether references to nested associations by their plain name are rewritten
+     * to the path based alias they are joined with, with a notice.
+     *
+     * When null, the value is read from the `Database.deepAssociationsFallback`
+     * configuration key, which defaults to true.
+     *
+     * @var bool|null
+     */
+    protected ?bool $deepAssociationsFallback = null;
+
+    /**
+     * The associations attached to the query under an alias different from their
+     * name, as association name => list of aliases (as keys).
+     *
+     * @var array<string, array<string, true>>
+     */
+    protected array $pathAliases = [];
+
+    /**
+     * The plain name fallback notices already triggered, so each is only triggered once.
+     *
+     * @var array<string, true>
+     */
+    protected static array $fallbackNotices = [];
 
     /**
      * Sets the list of associations that should be eagerly loaded along for a
@@ -220,6 +258,160 @@ class EagerLoader
     }
 
     /**
+     * Sets whether nested associations are joined using aliases derived from their
+     * full association path.
+     *
+     * When enabled, an association contained through a path like `Creator.Contacts`
+     * is joined as `Creator_Contacts` instead of `Contacts`. This allows the same
+     * association to be joined multiple times through different paths (for
+     * example `Creator.Contacts` and `Modifier.Contacts`) without alias conflicts.
+     *
+     * Top level associations keep using their association name as alias.
+     *
+     * The default value is read from the `Database.deepAssociations` configuration key.
+     *
+     * @param bool $enable Whether to enable deep association aliases.
+     * @return $this
+     */
+    public function setDeepAssociations(bool $enable): static
+    {
+        $this->deepAssociations = $enable;
+        $this->normalized = null;
+        $this->loadExternal = [];
+        $this->aliasList = [];
+        $this->matching?->setDeepAssociations($enable);
+
+        return $this;
+    }
+
+    /**
+     * Gets whether nested associations are joined using aliases derived from
+     * their full association path.
+     *
+     * @return bool
+     */
+    public function isDeepAssociationsEnabled(): bool
+    {
+        return $this->deepAssociations ??= (bool)Configure::read('Database.deepAssociations');
+    }
+
+    /**
+     * Sets whether references to nested associations by their plain name are
+     * rewritten to the path based alias they are joined with.
+     *
+     * Enabling deep associations changes the alias of nested associations, so
+     * conditions, fields and order clauses using `Authors.name` for an association
+     * contained as `Articles.Authors` would no longer work. While the fallback is
+     * enabled, such references are rewritten to `Articles_Authors.name` and an
+     * `E_USER_NOTICE` is triggered. `_matchingData` entries are also made available
+     * under the plain association name, with a notice. Each distinct notice is only
+     * triggered once per process.
+     * References to an association joined through several paths cannot be
+     * rewritten and throw an exception.
+     *
+     * Disable the fallback once the application uses the path based aliases
+     * everywhere. The default value is read from the `Database.deepAssociationsFallback`
+     * configuration key, and is true when it is not set.
+     *
+     * @param bool $enable Whether to enable the plain name fallback.
+     * @return $this
+     */
+    public function setDeepAssociationsFallback(bool $enable): static
+    {
+        $this->deepAssociationsFallback = $enable;
+        $this->matching?->setDeepAssociationsFallback($enable);
+
+        return $this;
+    }
+
+    /**
+     * Gets whether references to nested associations by their plain name are
+     * rewritten to the path based alias they are joined with.
+     *
+     * Always false when deep associations are disabled.
+     *
+     * @return bool
+     */
+    public function isDeepAssociationsFallbackEnabled(): bool
+    {
+        if (!$this->isDeepAssociationsEnabled()) {
+            return false;
+        }
+
+        $this->deepAssociationsFallback ??= (bool)(Configure::read('Database.deepAssociationsFallback') ?? true);
+
+        return $this->deepAssociationsFallback;
+    }
+
+    /**
+     * Registers an association attached to the query under an alias different from its name.
+     *
+     * @param string $name The association name.
+     * @param string $alias The alias used in the query.
+     * @return void
+     * @internal
+     */
+    public function addPathAlias(string $name, string $alias): void
+    {
+        $this->pathAliases[$name][$alias] = true;
+    }
+
+    /**
+     * Returns the plain association names that can be used to reference associations
+     * joined under a path based alias.
+     *
+     * The first element maps the association names to the alias used in the query.
+     * The second one lists the association names that are joined under several aliases,
+     * with the list of aliases. Names that are also an alias in the query are skipped.
+     *
+     * @param \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface|array> $query The query.
+     * @return array{0: array<string, string>, 1: array<string, list<string>>}
+     * @internal
+     */
+    public function pathAliasFallbacks(SelectQuery $query): array
+    {
+        $existing = [];
+        foreach (array_keys($query->clause('from')) as $alias) {
+            $existing[$alias] = true;
+        }
+        foreach (array_keys($query->clause('join')) as $alias) {
+            $existing[$alias] = true;
+        }
+
+        $map = [];
+        $ambiguous = [];
+        foreach ($this->pathAliases as $name => $aliases) {
+            if (isset($existing[$name])) {
+                continue;
+            }
+            $aliases = array_keys($aliases);
+            if (count($aliases) === 1) {
+                $map[$name] = $aliases[0];
+            } else {
+                $ambiguous[$name] = $aliases;
+            }
+        }
+
+        return [$map, $ambiguous];
+    }
+
+    /**
+     * Returns the eager loader used for `matching` associations, creating it if required.
+     *
+     * @return self
+     */
+    protected function matchingLoader(): self
+    {
+        if ($this->matching === null) {
+            $this->matching = new static();
+            $this->matching->deepAssociations = $this->deepAssociations;
+            $this->matching->deepAssociationsFallback = $this->deepAssociationsFallback;
+        }
+
+        return $this->matching;
+    }
+
+    /**
      * Adds a new association to the list that will be used to filter the results of
      * any given query based on the results of finding records for that association.
      * You can pass a dot separated path of associations to this method as its first
@@ -240,7 +432,7 @@ class EagerLoader
      */
     public function setMatching(string $associationPath, ?Closure $builder = null, array $options = []): static
     {
-        $this->matching ??= new static();
+        $this->matchingLoader();
 
         $options += ['joinType' => SelectQuery::JOIN_TYPE_INNER];
         $sharedOptions = ['negateMatch' => false, 'matching' => true] + $options;
@@ -259,7 +451,7 @@ class EagerLoader
 
         // Add all options to target association contain which is the last in nested chain
         $nested = ['matching' => true, 'queryBuilder' => $builder ?? fn($q) => $q] + $options;
-        $this->matching->contain($contains);
+        $this->matchingLoader()->contain($contains);
 
         return $this;
     }
@@ -271,9 +463,7 @@ class EagerLoader
      */
     public function getMatching(): array
     {
-        $this->matching ??= new static();
-
-        return $this->matching->getContain();
+        return $this->matchingLoader()->getContain();
     }
 
     /**
@@ -304,7 +494,7 @@ class EagerLoader
                 $repository,
                 $alias,
                 $options,
-                ['root' => ''],
+                ['root' => '', 'sourceAlias' => $repository->getAlias(), 'joinPath' => ''],
             );
         }
 
@@ -414,6 +604,7 @@ class EagerLoader
             return;
         }
 
+        $this->pathAliases = [];
         $attachable = $this->attachableAssociations($repository);
         $processed = [];
         do {
@@ -422,6 +613,8 @@ class EagerLoader
                     'aliasPath' => $loadable->aliasPath(),
                     'propertyPath' => $loadable->propertyPath(),
                     'includeFields' => $includeFields,
+                    'alias' => $loadable->queryAlias(),
+                    'sourceAlias' => $loadable->sourceAlias(),
                 ];
                 $loadable->instance()->attachTo($query, $config);
                 $processed[$alias] = true;
@@ -430,6 +623,108 @@ class EagerLoader
             $newAttachable = $this->attachableAssociations($repository);
             $attachable = array_diff_key($newAttachable, $processed);
         } while ($attachable !== []);
+
+        $this->applyPathAliasFallback($query);
+    }
+
+    /**
+     * Rewrites references to nested associations by their plain name to the path
+     * based alias they are joined with, triggering a notice for each of them.
+     *
+     * @param \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface|array> $query The query to rewrite.
+     * @return void
+     * @see \Cake\ORM\EagerLoader::setDeepAssociationsFallback()
+     */
+    protected function applyPathAliasFallback(SelectQuery $query): void
+    {
+        if (!$this->pathAliases || !$this->isDeepAssociationsFallbackEnabled()) {
+            return;
+        }
+
+        [$map, $ambiguous] = $this->pathAliasFallbacks($query);
+        if (!$map && !$ambiguous) {
+            return;
+        }
+
+        $rewriter = new AliasRewriter($map, $ambiguous);
+        $rewriter->rewriteQuery($query);
+        foreach ($rewriter->used() as $name => $alias) {
+            static::triggerFallbackNotice("{$name}:{$alias}", static::fallbackNotice($name, $alias));
+        }
+    }
+
+    /**
+     * Triggers a plain name fallback notice, unless it has already been triggered.
+     *
+     * Each notice is only triggered once per process, so the logs are not flooded
+     * while an application is updated to use the path based aliases.
+     *
+     * @param string $key The key identifying the notice.
+     * @param string $message The notice message.
+     * @return void
+     * @internal
+     */
+    public static function triggerFallbackNotice(string $key, string $message): void
+    {
+        if (isset(static::$fallbackNotices[$key])) {
+            return;
+        }
+        static::$fallbackNotices[$key] = true;
+        trigger_error($message, E_USER_NOTICE);
+    }
+
+    /**
+     * Forgets the plain name fallback notices already triggered, so they are triggered again.
+     *
+     * @return void
+     * @internal
+     */
+    public static function resetFallbackNotices(): void
+    {
+        static::$fallbackNotices = [];
+    }
+
+    /**
+     * Returns the notice triggered when `_matchingData` entries are also made available
+     * under the plain association name.
+     *
+     * @param array<string, string> $fallback Map of association names to the aliases used in the query.
+     * @return string
+     * @internal
+     */
+    public static function matchingFallbackNotice(array $fallback): string
+    {
+        $pairs = [];
+        foreach ($fallback as $name => $alias) {
+            $pairs[] = "`{$alias}` as `{$name}`";
+        }
+
+        return sprintf(
+            'The `_matchingData` entries %s are also available under the association name because ' .
+            '`Database.deepAssociations` is enabled. Read them using the alias the association is joined with, ' .
+            'and disable `Database.deepAssociationsFallback` once all references are updated.',
+            implode(', ', $pairs),
+        );
+    }
+
+    /**
+     * Returns the notice triggered when a nested association is referenced by its plain name.
+     *
+     * @param string $name The association name used.
+     * @param string $alias The alias the association is joined with.
+     * @return string
+     * @internal
+     */
+    public static function fallbackNotice(string $name, string $alias): string
+    {
+        return sprintf(
+            'The association `%s` is joined as `%s` because `Database.deepAssociations` is enabled, ' .
+            'use `%s` instead of `%s`. Disable `Database.deepAssociationsFallback` once all references are updated.',
+            $name,
+            $alias,
+            $alias,
+            $name,
+        );
     }
 
     /**
@@ -477,10 +772,13 @@ class EagerLoader
      * @param \Cake\ORM\Table $parent Owning side of the association.
      * @param string $alias Name of the association to be loaded.
      * @param array<string, mixed> $options List of extra options to use for this association.
-     * @param array<string, mixed> $paths An array with two values, the first one is a list of dot
-     * separated strings representing associations that lead to this `$alias` in the
-     * chain of associations to be loaded. The second value is the path to follow in
-     * entities' properties to fetch a record of the corresponding association.
+     * @param array<string, mixed> $paths An array with the following keys: `aliasPath`, a dot
+     * separated string representing associations that lead to this `$alias` in the chain of
+     * associations to be loaded; `propertyPath`, the path to follow in entities' properties to
+     * fetch a record of the corresponding association; `root`, the closest ancestor that is
+     * loaded with a separate query; `sourceAlias`, the alias under which the parent table
+     * appears in the query; `joinPath`, the dot separated path of associations joined in the
+     * same query that lead to this `$alias`.
      * @return \Cake\ORM\EagerLoadable Object with normalized associations
      * @throws \InvalidArgumentException When containments refer to associations that do not exist.
      */
@@ -489,14 +787,26 @@ class EagerLoader
         $defaults = $this->containOptions;
         $instance = $parent->getAssociation($alias);
 
-        $paths += ['aliasPath' => '', 'propertyPath' => '', 'root' => $alias];
+        $paths += [
+            'aliasPath' => '',
+            'propertyPath' => '',
+            'root' => $alias,
+            'sourceAlias' => $parent->getAlias(),
+            'joinPath' => '',
+        ];
         $paths['aliasPath'] .= '.' . $alias;
+        $paths['joinPath'] = trim($paths['joinPath'] . '.' . $alias, '.');
+
+        $queryAlias = $alias;
+        if ($this->isDeepAssociationsEnabled() && str_contains($paths['joinPath'], '.')) {
+            $queryAlias = static::deepAlias($paths['joinPath']);
+        }
 
         if (
             isset($options['matching']) &&
             $options['matching'] === true
         ) {
-            $paths['propertyPath'] = '_matchingData.' . $alias;
+            $paths['propertyPath'] = '_matchingData.' . $queryAlias;
         } else {
             $paths['propertyPath'] .= '.' . $instance->getProperty();
         }
@@ -511,6 +821,8 @@ class EagerLoader
             'aliasPath' => trim($paths['aliasPath'], '.'),
             'propertyPath' => trim($paths['propertyPath'], '.'),
             'targetProperty' => $instance->getProperty(),
+            'queryAlias' => $queryAlias,
+            'sourceAlias' => $paths['sourceAlias'],
         ];
         $config['canBeJoined'] = $instance->canBeJoined($config['config']);
         $eagerLoadable = new EagerLoadable($alias, $config);
@@ -519,7 +831,12 @@ class EagerLoader
             $this->aliasList[$paths['root']][$alias][] = $eagerLoadable;
         } else {
             $paths['root'] = $config['aliasPath'];
+            // Associations below this one are loaded with a separate query
+            // on the target table, where this association is the main table.
+            $paths['joinPath'] = '';
+            $queryAlias = $table->getAlias();
         }
+        $paths['sourceAlias'] = $queryAlias;
 
         foreach ($extra as $t => $assoc) {
             $eagerLoadable->addAssociation(
@@ -529,6 +846,21 @@ class EagerLoader
         }
 
         return $eagerLoadable;
+    }
+
+    /**
+     * Returns the query alias to use for a nested association when deep
+     * associations are enabled.
+     *
+     * The alias is built from the dot separated path of joined associations that
+     * lead to it, e.g. `Creator.Contacts` becomes `Creator_Contacts`.
+     *
+     * @param string $joinPath Dot separated path of joined associations.
+     * @return string
+     */
+    public static function deepAlias(string $joinPath): string
+    {
+        return str_replace('.', '_', $joinPath);
     }
 
     /**
@@ -542,6 +874,12 @@ class EagerLoader
      */
     protected function fixStrategies(): void
     {
+        if ($this->isDeepAssociationsEnabled()) {
+            // Nested associations get unique aliases derived from their path,
+            // so there is nothing to fix.
+            return;
+        }
+
         foreach ($this->aliasList as $aliases) {
             foreach ($aliases as $configs) {
                 if (count($configs) < 2) {
@@ -588,14 +926,16 @@ class EagerLoader
     protected function resolveJoins(array $associations, array $matching = []): array
     {
         $result = [];
-        foreach ($matching as $table => $loadable) {
-            $result[$table] = $loadable;
+        foreach ($matching as $loadable) {
+            $this->checkPathAliasCollision($result, $loadable);
+            $result[$loadable->queryAlias()] = $loadable;
             $result = $this->mergeJoins($result, $this->resolveJoins($loadable->associations(), []));
         }
         foreach ($associations as $table => $loadable) {
             $inMatching = isset($matching[$table]);
             if (!$inMatching && $loadable->canBeJoined()) {
-                $result[$table] = $loadable;
+                $this->checkPathAliasCollision($result, $loadable);
+                $result[$loadable->queryAlias()] = $loadable;
                 $result = $this->mergeJoins($result, $this->resolveJoins($loadable->associations(), []));
                 continue;
             }
@@ -612,6 +952,39 @@ class EagerLoader
     }
 
     /**
+     * Throws an exception when deep associations are enabled and the passed association
+     * is joined under the same alias as an association reached through a different path.
+     *
+     * Path based aliases replace dots with underscores, so `Creator_Contacts.Emails`
+     * and `Creator.Contacts_Emails` are both joined as `Creator_Contacts_Emails`, and
+     * one of the joins would be lost.
+     *
+     * @param array<string, \Cake\ORM\EagerLoadable> $joins The joins collected so far, keyed by alias.
+     * @param \Cake\ORM\EagerLoadable $loadable The association to join.
+     * @return void
+     * @throws \InvalidArgumentException When the alias is already used by a different association path.
+     */
+    protected function checkPathAliasCollision(array $joins, EagerLoadable $loadable): void
+    {
+        $alias = $loadable->queryAlias();
+        if (
+            !isset($joins[$alias]) ||
+            !$this->isDeepAssociationsEnabled() ||
+            $joins[$alias]->aliasPath() === $loadable->aliasPath()
+        ) {
+            return;
+        }
+
+        throw new InvalidArgumentException(sprintf(
+            'The associations `%s` and `%s` are both joined as `%s` because `Database.deepAssociations` ' .
+            'is enabled. Rename one of the associations so that their paths produce different aliases.',
+            $joins[$alias]->aliasPath(),
+            $loadable->aliasPath(),
+            $alias,
+        ));
+    }
+
+    /**
      * Merges association joins and throws an exception if there are conflicts.
      *
      * @param array<string, \Cake\ORM\EagerLoadable> $a
@@ -621,6 +994,7 @@ class EagerLoader
     private function mergeJoins(array $a, array $b): array
     {
         foreach ($b as $alias => $loadable) {
+            $this->checkPathAliasCollision($a, $loadable);
             if (isset($a[$alias])) {
                 assert(false, sprintf(
                     'You cannot join with `%s` because it conflicts with the existing `%s` join.'
@@ -669,7 +1043,7 @@ class EagerLoader
             $contain = $meta->associations();
             $instance = $meta->instance();
             $config = $meta->getConfig();
-            $alias = $instance->getSource()->getAlias();
+            $alias = $meta->sourceAlias() ?? $instance->getSource()->getAlias();
             $path = $meta->aliasPath();
 
             $requiresKeys = $instance->requiresKeys($config);
@@ -699,6 +1073,7 @@ class EagerLoader
                     'contain' => $contain,
                     'keys' => $keys,
                     'nestKey' => $meta->aliasPath(),
+                    'sourceAlias' => $alias,
                 ],
             );
             $results = array_map($callback, $results);
@@ -711,12 +1086,14 @@ class EagerLoader
      * Returns an array having as keys a dotted path of associations that participate
      * in this eager loader. The values of the array will contain the following keys:
      *
-     * - `alias`: The association alias
+     * - `alias`: The alias the association is joined with in the query
      * - `instance`: The association instance
      * - `canBeJoined`: Whether the association will be loaded using a JOIN
      * - `entityClass`: The entity that should be used for hydrating the results
      * - `nestKey`: A dotted path that can be used to correctly insert the data into the results.
      * - `matching`: Whether it is an association loaded through `matching()`.
+     * - `targetProperty`: The property name where the association results are nested.
+     * - `sourceAlias`: The alias of the source table in the query, or null if it is the default one.
      *
      * @param \Cake\ORM\Table $table The table containing the association that
      * will be normalized.
@@ -749,19 +1126,21 @@ class EagerLoader
      */
     protected function buildAssociationsMap(array $map, array $level, bool $matching = false): array
     {
-        foreach ($level as $assoc => $meta) {
+        foreach ($level as $meta) {
             $canBeJoined = $meta->canBeJoined();
             $instance = $meta->instance();
             $associations = $meta->associations();
             $forMatching = $meta->forMatching();
+            $queryAlias = $meta->queryAlias();
             $map[] = [
-                'alias' => $assoc,
+                'alias' => $queryAlias,
                 'instance' => $instance,
                 'canBeJoined' => $canBeJoined,
                 'entityClass' => $instance->getTarget()->getEntityClass(),
-                'nestKey' => $canBeJoined ? $assoc : $meta->aliasPath(),
+                'nestKey' => $canBeJoined ? $queryAlias : $meta->aliasPath(),
                 'matching' => $forMatching ?? $matching,
                 'targetProperty' => $meta->targetProperty(),
+                'sourceAlias' => $meta->sourceAlias(),
             ];
             if ($canBeJoined && $associations) {
                 $map = $this->buildAssociationsMap($map, $associations, $matching);
@@ -793,6 +1172,7 @@ class EagerLoader
     ): void {
         $this->joinsMap[$alias] = new EagerLoadable($alias, [
             'aliasPath' => $alias,
+            'queryAlias' => $alias,
             'instance' => $assoc,
             'canBeJoined' => true,
             'forMatching' => $asMatching,
@@ -856,13 +1236,12 @@ class EagerLoader
                 continue;
             }
 
-            $source = $instance->getSource();
             /** @var array<string> $keys */
             $keys = $instance->type() === Association::MANY_TO_ONE ?
                 (array)$instance->getForeignKey() :
                 (array)$instance->getBindingKey();
 
-            $alias = $source->getAlias();
+            $alias = $meta->sourceAlias() ?? $instance->getSource()->getAlias();
             $pkFields = [];
             foreach ($keys as $key) {
                 $pkFields[] = (string)array_key_first($query->aliasField($key, $alias));
