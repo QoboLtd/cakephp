@@ -61,6 +61,7 @@ class DeepAssociationsFallbackTest extends TestCase
         parent::setUp();
         Configure::write('Database.deepAssociations', true);
         Configure::delete('Database.deepAssociationsFallback');
+        EagerLoader::resetFallbackNotices();
 
         $this->comments = $this->getTableLocator()->get('Comments');
         $this->comments->belongsTo('Articles');
@@ -74,6 +75,12 @@ class DeepAssociationsFallbackTest extends TestCase
         $authors->hasOne('Profiles', ['foreignKey' => 'user_id']);
 
         $this->comments->Users->getTarget()->hasOne('Profiles', ['foreignKey' => 'user_id']);
+    }
+
+    protected function tearDown(): void
+    {
+        EagerLoader::resetFallbackNotices();
+        parent::tearDown();
     }
 
     /**
@@ -228,7 +235,7 @@ class DeepAssociationsFallbackTest extends TestCase
         $this->assertSame('mariano', $matching['Authors']->name);
         $this->assertSame('larry', $comments[1]->_matchingData['Authors']->name);
 
-        $this->assertCount(1, $this->notices, 'One notice per query result');
+        $this->assertCount(1, $this->notices, 'One notice for all the rows');
         $this->assertStringContainsString(
             'The `_matchingData` entries `Articles_Authors` as `Authors` are also available',
             $this->notices[0],
@@ -278,5 +285,108 @@ class DeepAssociationsFallbackTest extends TestCase
         $this->assertSame([1, 5], $result->items()->extract('id')->toList());
         $this->assertSame('Authors.name', $result->pagingParam('sort'));
         $this->assertCount(1, $this->notices);
+    }
+
+    public function testQuotedIdentifiersUsingPlainName(): void
+    {
+        $query = $this->comments->find()
+            ->contain('Articles.Authors')
+            ->where(['"Authors"."name" = :name'])
+            ->bind(':name', 'larry')
+            ->orderBy(['Comments.id' => 'ASC']);
+
+        $this->collectNotices(fn() => $query->sql());
+
+        $this->assertStringContainsString('"Articles_Authors"."name" = :name', $query->sql());
+        $this->assertCount(1, $this->notices);
+    }
+
+    public function testCorrelatedSubqueryUsingPlainName(): void
+    {
+        $profiles = $this->getTableLocator()->get('Profiles');
+        $subquery = $profiles->find()
+            ->select(['Profiles.id'])
+            ->where(function ($exp) {
+                return $exp->equalFields('Profiles.user_id', 'Authors.id');
+            });
+
+        $query = $this->comments->find()
+            ->contain('Articles.Authors')
+            ->where(fn($exp) => $exp->exists($subquery))
+            ->orderBy(['Comments.id' => 'ASC']);
+
+        $ids = $this->collectNotices(fn() => $query->all()->extract('id')->toList());
+
+        // Authors 1 (mariano) and 3 (larry) have profiles, so all the comments match.
+        $this->assertSame([1, 2, 3, 4, 5, 6], $ids);
+        $this->assertStringContainsString('Profiles.user_id = Articles_Authors.id', $this->sql($query));
+        $this->assertCount(1, $this->notices);
+    }
+
+    public function testSubqueryDefiningThePlainNameIsNotRewritten(): void
+    {
+        $authors = $this->getTableLocator()->get('Authors');
+        $subquery = $authors->find()
+            ->select(['Authors.id'])
+            ->where(['Authors.name' => 'larry']);
+
+        $query = $this->comments->find()
+            ->contain('Articles.Authors')
+            ->where(['Articles_Authors.id IN' => $subquery])
+            ->orderBy(['Comments.id' => 'ASC']);
+
+        $ids = $this->collectNotices(fn() => $query->all()->extract('id')->toList());
+
+        $this->assertSame([5, 6], $ids);
+        $this->assertStringContainsString('WHERE Authors.name = ', $this->sql($subquery));
+        $this->assertSame([], $this->notices);
+    }
+
+    public function testWindowAndEpilogUsingPlainName(): void
+    {
+        $query = $this->comments->find()
+            ->contain('Articles.Authors')
+            ->window('per_author', fn($window) => $window->partition('Authors.id'))
+            ->epilog('/* Authors.name */');
+
+        $this->collectNotices(fn() => $query->sql());
+
+        $sql = $this->sql($query);
+        $this->assertStringContainsString('per_author AS (PARTITION BY Articles_Authors.id)', $sql);
+        $this->assertStringContainsString('/* Articles_Authors.name */', $sql);
+        $this->assertCount(1, $this->notices);
+    }
+
+    public function testNoticesAreTriggeredOncePerProcess(): void
+    {
+        $find = fn() => $this->comments->find()
+            ->contain('Articles.Authors')
+            ->where(['Authors.name' => 'larry'])
+            ->all();
+
+        $this->collectNotices($find);
+        $this->assertCount(1, $this->notices);
+
+        $this->collectNotices($find);
+        $this->assertSame([], $this->notices, 'The same notice is not triggered again');
+
+        EagerLoader::resetFallbackNotices();
+        $this->collectNotices($find);
+        $this->assertCount(1, $this->notices);
+    }
+
+    public function testMatchingDataJunctionUsingPlainName(): void
+    {
+        $comment = $this->collectNotices(fn() => $this->comments->find()
+            ->matching('Articles.Tags')
+            ->where(['Comments.id' => 1])
+            ->orderBy(['Tags.id' => 'ASC'])
+            ->firstOrFail());
+
+        $matching = $comment->_matchingData;
+        $this->assertArrayHasKey('Articles_ArticlesTags', $matching);
+        $this->assertSame($matching['Articles_ArticlesTags'], $matching['ArticlesTags']);
+        $this->assertSame($matching['Articles_Tags'], $matching['Tags']);
+        $this->assertSame(1, $matching['ArticlesTags']->tag_id);
     }
 }

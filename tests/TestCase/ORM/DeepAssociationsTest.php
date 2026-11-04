@@ -17,11 +17,14 @@ declare(strict_types=1);
 namespace Cake\Test\TestCase\ORM;
 
 use Cake\Core\Configure;
+use Cake\ORM\Behavior\Translate\EavStrategy;
+use Cake\ORM\Behavior\Translate\ShadowTableStrategy;
 use Cake\ORM\EagerLoader;
 use Cake\ORM\Query\SelectQuery;
 use Cake\ORM\Table;
 use Cake\TestSuite\TestCase;
 use InvalidArgumentException;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
  * Tests joining the same association through different paths in a single
@@ -41,9 +44,11 @@ class DeepAssociationsTest extends TestCase
         'core.Articles',
         'core.ArticlesTags',
         'core.Authors',
+        'core.AuthorsTranslations',
         'core.Comments',
         'core.Profiles',
         'core.Tags',
+        'core.Translates',
         'core.Users',
     ];
 
@@ -498,5 +503,55 @@ class DeepAssociationsTest extends TestCase
         $sql = $this->sql($query);
         $this->assertStringContainsString('LEFT JOIN profiles Profiles', $sql);
         $this->assertStringContainsString('LEFT JOIN profiles Contacts_Profiles', $sql);
+    }
+
+    public static function translateStrategyProvider(): array
+    {
+        return [
+            'eav' => [EavStrategy::class],
+            'shadow table' => [ShadowTableStrategy::class],
+        ];
+    }
+
+    /**
+     * A translated association contained through a path is joined under its path alias,
+     * along with the translation tables of its behavior.
+     */
+    #[DataProvider('translateStrategyProvider')]
+    public function testTranslatedNestedAssociation(string $strategy): void
+    {
+        $authors = $this->comments->Articles->getTarget()->Authors->getTarget();
+        $authors->addBehavior('Translate', ['fields' => ['name'], 'strategyClass' => $strategy]);
+        $authors->getBehavior('Translate')->setLocale('eng');
+
+        $comment = $this->comments->find()
+            ->contain('Articles.Authors')
+            ->where(['Comments.id' => 1])
+            ->firstOrFail();
+
+        $this->assertSame('May-rianoh', $comment->article->author->name);
+        $this->assertSame('eng', $comment->article->author->_locale);
+    }
+
+    /**
+     * The same, for an association loaded through `matching()`. Translate does not
+     * translate the fields of `_matchingData` entries (with or without deep associations),
+     * only the locale is set.
+     */
+    #[DataProvider('translateStrategyProvider')]
+    public function testTranslatedNestedMatching(string $strategy): void
+    {
+        $authors = $this->comments->Articles->getTarget()->Authors->getTarget();
+        $authors->addBehavior('Translate', ['fields' => ['name'], 'strategyClass' => $strategy]);
+        $authors->getBehavior('Translate')->setLocale('eng');
+
+        $comment = $this->comments->find()
+            ->matching('Articles.Authors')
+            ->where(['Comments.id' => 1])
+            ->firstOrFail();
+
+        $author = $comment->_matchingData['Articles_Authors'];
+        $this->assertSame(1, $author->id);
+        $this->assertSame('eng', $author->_locale);
     }
 }

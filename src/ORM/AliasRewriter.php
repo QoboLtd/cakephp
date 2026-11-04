@@ -22,6 +22,7 @@ use Cake\Database\Expression\IdentifierExpression;
 use Cake\Database\Expression\QueryExpression;
 use Cake\Database\ExpressionInterface;
 use Cake\Database\Query\SelectQuery;
+use Cake\ORM\Query\SelectQuery as OrmSelectQuery;
 
 /**
  * Rewrites table aliases referenced in `Alias.field` identifiers, conditions and
@@ -31,7 +32,8 @@ use Cake\Database\Query\SelectQuery;
  * path (see `Database.deepAssociations`) to point references to the original alias
  * at the alias used in the query.
  *
- * Sub-queries are left untouched as they carry their own table aliases.
+ * Sub-queries are rewritten as well, except for the aliases they define themselves,
+ * so correlated sub-queries can reference aliases of the outer query.
  *
  * @internal
  */
@@ -64,8 +66,10 @@ class AliasRewriter
         if ($names) {
             usort($names, fn(string $a, string $b): int => strlen($b) <=> strlen($a));
             $names = array_map(fn(string $name): string => preg_quote($name, '/'), $names);
-            // An alias followed by a dot, not preceded by a word character, dot or quote.
-            $this->pattern = '/(?<![\w."`\[])(' . implode('|', $names) . ')(?=\.)/u';
+            $names = implode('|', $names);
+            // An alias, bare or quoted, followed by a dot and not preceded by a word character or a dot.
+            $this->pattern = '/(?<![\w.])(?|"(' . $names . ')"|`(' . $names . ')`|\[(' . $names . ')\]|' .
+                '(?<!["`\[])(' . $names . '))(?=\.)/u';
         }
     }
 
@@ -80,7 +84,7 @@ class AliasRewriter
     }
 
     /**
-     * Rewrites the aliases referenced in a string such as `Alias.field`,
+     * Rewrites the aliases referenced in a string such as `Alias.field`, `"Alias"."field"`,
      * `COUNT(Alias.field)` or a plain SQL condition.
      *
      * @param string $sql The string to rewrite.
@@ -107,7 +111,8 @@ class AliasRewriter
                 }
                 $this->used[$name] = $this->aliasMap[$name];
 
-                return $this->aliasMap[$name];
+                // Keep the quotes, if any.
+                return str_replace($name, $this->aliasMap[$name], $matches[0]);
             },
             $sql,
         );
@@ -127,8 +132,13 @@ class AliasRewriter
 
         $rewrite = function (mixed $expression, ?string $clause = null): void {
             // Query::traverse() passes its clauses (with the clause name) instead of
-            // nested expressions. Sub-queries keep their own aliases, skip them.
+            // nested expressions, sub-queries are handled by rewriteSubquery().
             if ($clause !== null || !$expression instanceof ExpressionInterface) {
+                return;
+            }
+            if ($expression instanceof SelectQuery) {
+                $this->rewriteSubquery($expression);
+
                 return;
             }
             $this->rewriteNode($expression);
@@ -140,7 +150,10 @@ class AliasRewriter
 
     /**
      * Rewrites the aliases referenced in the clauses of a query: select, distinct,
-     * where, group, having, order and the conditions of joins.
+     * where, group, having, order, window, epilog and the conditions of joins.
+     *
+     * Common table expressions are left untouched, as they cannot reference the
+     * tables joined by the query.
      *
      * @param \Cake\Database\Query\SelectQuery<mixed> $query The query to rewrite.
      * @return void
@@ -176,6 +189,72 @@ class AliasRewriter
         foreach ($query->clause('join') as $join) {
             if (($join['conditions'] ?? null) instanceof ExpressionInterface) {
                 $this->rewriteExpression($join['conditions']);
+            }
+        }
+
+        foreach ($query->clause('window') as $window) {
+            if ($window['window'] instanceof ExpressionInterface) {
+                $this->rewriteExpression($window['window']);
+            }
+        }
+
+        $epilog = $query->clause('epilog');
+        if (is_string($epilog)) {
+            $query->epilog($this->rewriteString($epilog));
+        } elseif ($epilog instanceof ExpressionInterface) {
+            $this->rewriteExpression($epilog);
+        }
+    }
+
+    /**
+     * Rewrites the aliases a sub-query references from the outer query.
+     *
+     * The aliases defined by the sub-query itself (its tables, joins and, for ORM
+     * queries, the associations it contains) are left untouched.
+     *
+     * @param \Cake\Database\Query\SelectQuery<mixed> $query The sub-query.
+     * @return void
+     */
+    protected function rewriteSubquery(SelectQuery $query): void
+    {
+        $own = [];
+        foreach (['from', 'join'] as $part) {
+            foreach (array_keys($query->clause($part)) as $alias) {
+                if (is_string($alias)) {
+                    $own[$alias] = true;
+                }
+            }
+        }
+        if ($query instanceof OrmSelectQuery) {
+            $own[$query->getRepository()->getAlias()] = true;
+            $loader = $query->getEagerLoader();
+            $this->collectNames($loader->getContain(), $own);
+            $this->collectNames($loader->getMatching(), $own);
+        }
+
+        $rewriter = new self(
+            array_diff_key($this->aliasMap, $own),
+            array_diff_key($this->ambiguous, $own),
+        );
+        $rewriter->rewriteQuery($query);
+        $this->used += $rewriter->used();
+    }
+
+    /**
+     * Collects the keys of a nested contain array, which include the association names.
+     *
+     * @param array $contain The contain array.
+     * @param array<string, true> $names The names collected so far.
+     * @return void
+     */
+    protected function collectNames(array $contain, array &$names): void
+    {
+        foreach ($contain as $name => $nested) {
+            if (is_string($name)) {
+                $names[$name] = true;
+            }
+            if (is_array($nested)) {
+                $this->collectNames($nested, $names);
             }
         }
     }

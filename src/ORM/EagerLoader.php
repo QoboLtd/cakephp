@@ -134,6 +134,13 @@ class EagerLoader
     protected array $_pathAliases = [];
 
     /**
+     * The plain name fallback notices already triggered, so each is only triggered once.
+     *
+     * @var array<string, true>
+     */
+    protected static array $_fallbackNotices = [];
+
+    /**
      * Sets the list of associations that should be eagerly loaded along for a
      * specific table using when a query is provided. The list of associated tables
      * passed to this method must have been previously set as associations using the
@@ -297,7 +304,8 @@ class EagerLoader
      * contained as `Articles.Authors` would no longer work. While the fallback is
      * enabled, such references are rewritten to `Articles_Authors.name` and an
      * `E_USER_NOTICE` is triggered. `_matchingData` entries are also made available
-     * under the plain association name, with a notice for each query result.
+     * under the plain association name, with a notice. Each distinct notice is only
+     * triggered once per process.
      * References to an association joined through several paths cannot be
      * rewritten and throw an exception.
      *
@@ -641,8 +649,39 @@ class EagerLoader
         $rewriter = new AliasRewriter($map, $ambiguous);
         $rewriter->rewriteQuery($query);
         foreach ($rewriter->used() as $name => $alias) {
-            trigger_error(static::fallbackNotice($name, $alias), E_USER_NOTICE);
+            static::triggerFallbackNotice("{$name}:{$alias}", static::fallbackNotice($name, $alias));
         }
+    }
+
+    /**
+     * Triggers a plain name fallback notice, unless it has already been triggered.
+     *
+     * Each notice is only triggered once per process, so the logs are not flooded
+     * while an application is updated to use the path based aliases.
+     *
+     * @param string $key The key identifying the notice.
+     * @param string $message The notice message.
+     * @return void
+     * @internal
+     */
+    public static function triggerFallbackNotice(string $key, string $message): void
+    {
+        if (isset(static::$_fallbackNotices[$key])) {
+            return;
+        }
+        static::$_fallbackNotices[$key] = true;
+        trigger_error($message, E_USER_NOTICE);
+    }
+
+    /**
+     * Forgets the plain name fallback notices already triggered, so they are triggered again.
+     *
+     * @return void
+     * @internal
+     */
+    public static function resetFallbackNotices(): void
+    {
+        static::$_fallbackNotices = [];
     }
 
     /**

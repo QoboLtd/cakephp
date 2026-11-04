@@ -97,7 +97,9 @@ class ResultSetFactory
         if ($query->getEagerLoader()->isDeepAssociationsFallbackEnabled()) {
             $data['matchingFallback'] = $this->matchingFallback($data['matchingAssoc']);
             if ($data['matchingFallback']) {
-                trigger_error(EagerLoader::matchingFallbackNotice($data['matchingFallback']), E_USER_NOTICE);
+                $key = '_matchingData:' . json_encode($data['matchingFallback']);
+                $message = EagerLoader::matchingFallbackNotice($data['matchingFallback']);
+                EagerLoader::triggerFallbackNotice($key, $message);
             }
         }
 
